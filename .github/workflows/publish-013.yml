@@ -1,0 +1,78 @@
+name: Publish verified MOZHNO 0.13.0 package
+on:
+  push:
+    branches: [publish-0.13.0]
+permissions:
+  contents: read
+concurrency:
+  group: mozhno-update-publication
+  cancel-in-progress: false
+jobs:
+  publish:
+    if: github.repository == 'Phoenixcard/mozhno-updates' && github.ref == 'refs/heads/publish-0.13.0'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout verified distribution parts
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          path: staging
+          persist-credentials: false
+      - name: Checkout the stable publication branch
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: main
+          path: publication
+      - name: Reassemble, verify and publish the APK atomically
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git -C publication rev-parse HEAD)" = 8b3d6357bdd49c661b90bce49f00f29c6aff8557
+          test ! -e publication/apk/15/MOZHNO-Mobile.apk
+          cd staging/.distribution-0.13.0
+          sha256sum --check <<'SUMS'
+          ed01bc768cf3842e6b2d12c230223c54d2a89b37a9822c0161d164077cd82c1c  part-00
+          83760dc767e35c51f544f3d1c6b64cd3a7ee62aaa3f7c96083154d9f52590224  part-01
+          31dc3e646a350646fdf91186e5340d19c432f7885ec55e5e08147d26ff18d531  part-02
+          873781626dd51bbb8b24aa66db26b1700b2c7ad81b45cb7ee9101b86fff4e0e3  part-03
+          dcd9ac428effb055467266b192a58495e3887270e20d4f231b544ab2e3833ca9  part-04
+          ffd55e7a26f08665a037d913c60d1e1ced57730faa00692da3b446ef14ab2e7b  part-05
+          efda7b551d6970240cb5d567f06115230ed1f44191515138213c9926684ecfc1  part-06
+          582b0c0cd89327e86bbf055d5cabf9615d7d76e5f52fa57d76954b8ffc79e070  part-07
+          d5bf4246b30556e49f2a6e90ca207778dd3893667cae2c4cd746423b4faa053c  part-08
+          324ef9602856bb855db17c742b94ad8aac7274a1732fb421326acdf9e4c65fd0  part-09
+          f9daa7dd341df3580d6d65e52b483c4ac14061f9a51a8ef8d6763cb54cefaaec  update.json
+          SUMS
+          cat part-{00..09} > "$RUNNER_TEMP/MOZHNO-Mobile.apk"
+          cd "$GITHUB_WORKSPACE"
+          printf '%s  %s\n' 'fdba1fa8763e35e925d3fe0a7e09bc63385ec53369f7c28233ef8e9c202cd41f' "$RUNNER_TEMP/MOZHNO-Mobile.apk" | sha256sum --check
+          python3 - "$RUNNER_TEMP" <<'PY'
+          import sys, pathlib, json, base64, zipfile, hashlib
+          dst=pathlib.Path(sys.argv[1])
+          apk=dst/'MOZHNO-Mobile.apk'
+          m=json.loads(pathlib.Path('staging/.distribution-0.13.0/update.json').read_bytes())
+          payload=base64.b64decode(m['payload'],validate=True)
+          sig=base64.b64decode(m['signature'],validate=True)
+          assert payload.decode('ascii').splitlines()==['MOZHNO-UPDATE-1','ru.mozhno.mobile','15','0.13.0',hashlib.sha256(apk.read_bytes()).hexdigest()]
+          assert apk.stat().st_size==29620467 and apk.stat().st_size<30*1024*1024
+          with zipfile.ZipFile(apk) as z:
+              (dst/'signer.pkcs7').write_bytes(z.read('META-INF/MOZHNO.RSA'))
+          (dst/'payload.bin').write_bytes(payload)
+          (dst/'signature.bin').write_bytes(sig)
+          PY
+          openssl pkcs7 -inform DER -in "$RUNNER_TEMP/signer.pkcs7" -print_certs -out "$RUNNER_TEMP/signer.pem"
+          test "$(openssl x509 -in "$RUNNER_TEMP/signer.pem" -outform DER | sha256sum | cut -d' ' -f1)" = e9189f355bf45389296a0fc530b4919c03153433d77e58cfcda420d11e978bb1
+          openssl x509 -in "$RUNNER_TEMP/signer.pem" -pubkey -noout > "$RUNNER_TEMP/signer.pub"
+          openssl dgst -sha256 -verify "$RUNNER_TEMP/signer.pub" -signature "$RUNNER_TEMP/signature.bin" "$RUNNER_TEMP/payload.bin"
+          cd publication
+          mkdir -p apk/15
+          cp "$RUNNER_TEMP/MOZHNO-Mobile.apk" apk/15/MOZHNO-Mobile.apk
+          cp ../staging/.distribution-0.13.0/update.json update.json
+          git add -- apk/15/MOZHNO-Mobile.apk update.json
+          test "$(git diff --cached --name-only | sort)" = "$(printf 'apk/15/MOZHNO-Mobile.apk\nupdate.json')"
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit -m 'Publish verified signed MOZHNO 0.13.0 (versionCode 15)'
+          git push origin HEAD:main
