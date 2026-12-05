@@ -1,0 +1,74 @@
+name: Publish verified public E5 model
+on:
+  push:
+    branches: [model-distribution]
+    paths: ['.github/workflows/e5-model.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  model:
+    if: github.ref == 'refs/heads/model-distribution'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      HF_HUB_DISABLE_TELEMETRY: '1'
+      HF_HUB_DISABLE_XET: '1'
+      TOKENIZERS_PARALLELISM: 'false'
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install fixed conversion tools
+        run: pip install numpy==1.26.4 onnx==1.17.0 onnxruntime==1.20.1 onnxruntime-extensions==0.13.0 transformers==4.46.3 tokenizers==0.20.3 sentencepiece==0.2.0 protobuf==5.29.2
+      - name: Reproduce exact verified public model
+        run: |
+          python - <<'PY'
+          import os, urllib.request, hashlib, zipfile
+          from pathlib import Path
+          import onnx
+          from transformers import AutoTokenizer
+          from onnxruntime_extensions import gen_processing_models
+          from onnxruntime.quantization import quantize_dynamic, QuantType
+          p=Path('model');p.mkdir()
+          base='https://huggingface.co/intfloat/multilingual-e5-small/resolve/fd1525a9fd15316a2d503bf26ab031a61d056e98/'
+          source_hashes={'model.onnx':'ca456c06b3a9505ddfd9131408916dd79290368331e7d76bb621f1cba6bc8665','sentencepiece.bpe.model':'cfc8146abe2a0488e9e2a0c56de7952f7c11ab059eca145a0a727afce0db2865','tokenizer.json':'0b44a9d7b51c3c62626640cda0e2c2f70fdacdc25bbbd68038369d14ebdf4c39'}
+          def digest(path):
+              with path.open('rb') as f:return hashlib.file_digest(f,'sha256').hexdigest()
+          for n in ['config.json','tokenizer_config.json','special_tokens_map.json','sentencepiece.bpe.model','tokenizer.json','model.onnx']:
+              with urllib.request.urlopen(base+'onnx/'+n,timeout=60) as r,(p/n).open('wb') as f:
+                  total=0
+                  while b:=r.read(1024*1024):
+                      total+=len(b)
+                      if total>550*1024*1024: raise ValueError('size')
+                      f.write(b)
+              if n in source_hashes:assert digest(p/n)==source_hashes[n]
+          os.environ['HF_HUB_OFFLINE']='1';os.environ['TRANSFORMERS_OFFLINE']='1'
+          tok=AutoTokenizer.from_pretrained(str(p),use_fast=False,local_files_only=True,trust_remote_code=False)
+          graph,_=gen_processing_models(tok,pre_kwargs={},opset=17)
+          onnx.save(graph,'tokenizer.onnx')
+          quantize_dynamic(str(p/'model.onnx'),'encoder.onnx',per_channel=False,weight_type=QuantType.QInt8,op_types_to_quantize=['Gather'])
+          hashes={'encoder.onnx':(181715582,'374a3cc034a1dba112ecd1a9fba920be63f295cada3c65ab15a0a3a84739fb19'),'tokenizer.onnx':(5069533,'4d28a2a61017a7b222164065d832e51103fbb3a4451c4e4938a2eeb8e83e44e8')}
+          for name,(size,sha) in hashes.items():
+              f=Path(name);assert f.stat().st_size==size and digest(f)==sha,(name,digest(f))
+          with zipfile.ZipFile('MOZHNO-E5-model.zip','w',compression=zipfile.ZIP_DEFLATED,compresslevel=3) as z:
+              for name in hashes:z.write(name,name)
+          with urllib.request.urlopen(base+'README.md',timeout=30) as r:
+              source=r.read(2*1024*1024+1);assert len(source)<=2*1024*1024
+              assert b'license: mit' in source.lower()
+              Path('UPSTREAM-MODEL-CARD.md').write_bytes(source)
+          Path('MODEL-LICENSE-NOTICE.txt').write_text('Source model: intfloat/multilingual-e5-small, revision fd1525a9fd15316a2d503bf26ab031a61d056e98.\nhttps://huggingface.co/intfloat/multilingual-e5-small\nUpstream license: MIT, as declared by the upstream model card.\nModified: ONNX embedding table quantized for mobile CPU; tokenizer converted to ONNX.\n\nMIT License\n\nPermission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the “Software”), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:\n\nThe above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.\n\nTHE SOFTWARE IS PROVIDED “AS IS”, WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.\n')
+          print('MODEL_ARCHIVE_SHA256='+digest(Path('MOZHNO-E5-model.zip')))
+          PY
+      - name: Publish only the model and its attribution
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(gh repo view "$GITHUB_REPOSITORY" --json isPrivate --jq .isPrivate)" = false
+          if gh release view e5-v1 --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo 'Release already exists; refusing to replace an immutable model.'; exit 1
+          fi
+          gh release create e5-v1 MOZHNO-E5-model.zip UPSTREAM-MODEL-CARD.md MODEL-LICENSE-NOTICE.txt --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title 'MOZHNO optional multilingual E5 model v1' --latest=false --notes 'Optional offline embedding model. Source: intfloat/multilingual-e5-small (MIT), pinned revision fd1525a9fd15316a2d503bf26ab031a61d056e98. Verified original weights; mobile quantization and tokenizer conversion. No application source, credentials or user data. Not an APK update.'
